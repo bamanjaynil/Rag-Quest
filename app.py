@@ -61,7 +61,6 @@ def load_all_chats() -> dict:
                 and isinstance(msg.get("content"), str)
             ]
 
-            # Skip empty chats so sidebar stays clean
             if not valid_messages:
                 continue
 
@@ -96,8 +95,9 @@ def save_all_chats(chats: dict) -> None:
 
 
 def start_blank_chat() -> None:
-    """Reset to a clean draft screen without creating an empty saved chat."""
+    """Reset to a clean draft screen and clear URL query param."""
     st.session_state["current_chat_id"] = None
+    st.query_params.pop("chat", None)
 
 
 # --------------------------------------------------
@@ -113,7 +113,6 @@ def inject_new_chat_shortcut() -> None:
             const win = window.parent;
             const doc = win.document;
 
-            // Remove any previous listener cleanly on rerun
             if (win._mwiKeyHandler) {
                 win.removeEventListener("keydown", win._mwiKeyHandler, true);
             }
@@ -218,14 +217,21 @@ inject_new_chat_shortcut()
 if "chats" not in st.session_state:
     st.session_state["chats"] = load_all_chats()
 
-# Always start on a clean blank screen (None) on fresh load/refresh
 if "current_chat_id" not in st.session_state:
-    st.session_state["current_chat_id"] = None
+    # Restore active chat on refresh via URL query param; otherwise start blank
+    url_chat_id = st.query_params.get("chat")
+    if url_chat_id and url_chat_id in st.session_state["chats"]:
+        st.session_state["current_chat_id"] = url_chat_id
+    else:
+        st.session_state["current_chat_id"] = None
+        if url_chat_id:
+            st.query_params.pop("chat", None)
 elif (
     st.session_state["current_chat_id"] is not None
     and st.session_state["current_chat_id"] not in st.session_state["chats"]
 ):
     st.session_state["current_chat_id"] = None
+    st.query_params.pop("chat", None)
 
 
 # --------------------------------------------------
@@ -272,6 +278,7 @@ with st.sidebar:
                 use_container_width=True,
             ):
                 st.session_state["current_chat_id"] = cid
+                st.query_params["chat"] = cid
                 st.rerun()
 
         with col2:
@@ -279,6 +286,7 @@ with st.sidebar:
                 del st.session_state["chats"][cid]
                 if cid == st.session_state["current_chat_id"]:
                     st.session_state["current_chat_id"] = None
+                    st.query_params.pop("chat", None)
                 save_all_chats(st.session_state["chats"])
                 st.rerun()
 
@@ -365,6 +373,7 @@ if prompt:
             "messages": [],
         }
         st.session_state["current_chat_id"] = current_chat_id
+        st.query_params["chat"] = current_chat_id
 
     current_chat = st.session_state["chats"][current_chat_id]
     is_first_message = len(current_chat["messages"]) == 0
