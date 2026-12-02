@@ -146,11 +146,18 @@ def search_knowledge_base(query: str, source_type: str = "all", top_k: int = 8) 
     return "\n\n".join(results)
 
 
-def search_logs(filename: str, keyword: str, max_results: int = 25) -> str:
+def search_logs(
+    filename: str,
+    keyword: str,
+    max_results: int = 25,
+    exclude_pattern: str = "",
+) -> str:
     """
-    Searches raw log files line-by-line (case-insensitive substring or regex) and returns
-    exact 1-based line citations: [LOG: <filename>:<line_number>].
-    Allowed filenames: cloud_acl_audit.json, auth_access.log, moderation_audit.log, rtmp_ingest.log
+    Searches raw log files line-by-line (case-insensitive regex) and returns exact 1-based
+    line citations: [LOG: <filename>:<line_number>].
+    - filename: cloud_acl_audit.json, auth_access.log, moderation_audit.log, or rtmp_ingest.log
+    - keyword: regex pattern. Batch multiple IDs/IPs/terms in ONE call using '|' (e.g. '10.42.8.87|10.42.9.12').
+    - exclude_pattern: optional regex to filter out noisy routine lines (e.g. 'GET_OBJECT.*Authorized').
     """
     fname = Path(filename).name
     if fname not in ALLOWED_LOG_FILES:
@@ -169,11 +176,20 @@ def search_logs(filename: str, keyword: str, max_results: int = 25) -> str:
     except re.error:
         pattern = re.compile(re.escape(keyword), re.IGNORECASE)
 
+    ex_pattern = None
+    if exclude_pattern:
+        try:
+            ex_pattern = re.compile(exclude_pattern, re.IGNORECASE)
+        except re.error:
+            ex_pattern = re.compile(re.escape(exclude_pattern), re.IGNORECASE)
+
     matches = []
     total_matches = 0
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
         for line_num, line in enumerate(f, start=1):
             if pattern.search(line):
+                if ex_pattern and ex_pattern.search(line):
+                    continue
                 total_matches += 1
                 if len(matches) < max_results:
                     matches.append(f"[LOG: {fname}:{line_num}] {line.strip()}")
@@ -183,26 +199,3 @@ def search_logs(filename: str, keyword: str, max_results: int = 25) -> str:
 
     header = f"Found {total_matches} total match(es) in {fname} (showing first {len(matches)}):\n"
     return header + "\n".join(matches)
-
-
-if __name__ == "__main__":
-    print("=== VERIFICATION GATE: TOOLS LAYER ===")
-
-    print("\n[Test 1: SQL Tool — Unverified Paid Payouts]")
-    print(
-        query_database(
-            """
-            SELECT p.payout_id, c.creator_id, c.handle, c.kyc_status, p.gross_inr, p.net_inr, p.paid_at, e.name AS approver
-            FROM payouts p
-            JOIN creators c ON p.creator_id = c.creator_id
-            LEFT JOIN employees e ON p.approved_by = e.emp_id
-            WHERE c.kyc_status != 'VERIFIED' AND p.status = 'PAID'
-            """
-        )
-    )
-
-    print("\n[Test 2: Hybrid Search — AetherStream in Slack & Emails]")
-    print(search_knowledge_base("AetherStream payout approved", source_type="all", top_k=3))
-
-    print("\n[Test 3: Log Search — Public/Exposed Buckets in cloud_acl_audit.json]")
-    print(search_logs("cloud_acl_audit.json", "PUBLIC|EXPOSED|PII|SDK", max_results=5))
