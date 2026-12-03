@@ -1,4 +1,3 @@
-
 import random
 import time
 from typing import Optional
@@ -14,6 +13,7 @@ TOOL_REGISTRY = {
     "query_database": tools.query_database,
     "search_knowledge_base": tools.search_knowledge_base,
     "search_logs": tools.search_logs,
+    "generate_export_file": tools.generate_export_file,
 }
 
 RETRYABLE_CODES = {408, 429, 500, 502, 503, 504}
@@ -53,7 +53,7 @@ Media Wave Interactive Pvt. Ltd. (MWI).
 Your responsibility is to answer questions about MWI accurately,
 completely, and without hallucination.
 
-You have three investigation tools:
+You have four investigation tools:
 
 1. query_database(sql_query)
    Read-only SQLite database access.
@@ -65,36 +65,56 @@ You have three investigation tools:
 3. search_logs(filename, keyword, max_results, exclude_pattern)
    Regex/keyword search over raw system logs.
 
+4. generate_export_file(filename, file_format, title, rows_json, report_markdown)
+   Generates a downloadable CSV, XLSX, or PDF file inside processed/exports/.
+
 INVESTIGATION RULES:
 
 - Never guess. Verify facts using the available tools.
-- Perform multi-hop investigations.
-- Follow IDs, IP addresses, creator handles, and employee names
-  across relevant databases, emails, Slack, documents, and logs.
+- Multi-Source Corroboration (CRITICAL): Never stop as soon as you find the
+  answer in 1 or 2 sources. Before writing your final answer, check for
+  corroborating evidence across ALL relevant sources:
+    * Database (`query_database`) for exact records, IDs, amounts, and timestamps.
+    * Policy & Financial Docs (`source_type="document"`) for violated rules or summaries.
+    * Emails (`source_type="email"`) AND Slack (`source_type="slack"`) for
+      approvals, discussions, and internal context.
+    * Raw Logs (`search_logs`) whenever a bucket, IP, auth event, RTMP stream,
+      or moderation action is involved—always pull exact line numbers and counts.
+- Follow IDs, IP addresses, creator handles, and employee names across sources.
 - Batch log searches using regex OR patterns whenever possible.
-- Verify cloud storage, authentication, RTMP, and moderation
-  incidents against their corresponding raw logs.
-- When investigating policy/SOP compliance, check Slack and
-  relevant logs instead of trusting official emails alone.
+- When investigating policy/SOP compliance, check Slack and relevant logs
+  instead of trusting official emails alone.
 - Double-check UTC timestamps and INR calculations.
-- Currency columns are stored as actual INR values.
-  Never divide them by 100.
+- Currency columns are stored as actual INR values. Never divide them by 100.
 - Timezone is strict UTC.
 - Always include primary keys in SQL queries.
 - Answer every sub-question explicitly.
-- Distinguish confirmed facts from assumptions.
 - If evidence is insufficient, explicitly say so.
+- File Export Consciousness: ONLY call `generate_export_file` when the user
+  explicitly asks for a downloadable file/export/CSV/Excel/PDF report, OR when
+  the result is a large multi-row audit table (>10 rows) where a spreadsheet
+  clearly adds value. NEVER generate files for normal Q&A.
+- Clean Markdown & Zero LaTeX: Format structured comparisons and multi-row
+  results as clean Markdown tables. NEVER use LaTeX math syntax (`$...$`,
+  `$$...$$`, `\\text{{}}`, `\\times`). Write currency as `INR 6,00,000`
+  (not `$600,000`) and plain math like `6,00,000 * 30% = 1,80,000`.
 
 MANDATORY CITATION FORMAT:
 
-Documents: [DOC: filename#p<page>]
-SQLite: [SQL: table:primary_key]
-Logs: [LOG: filename:line_number]
-Emails: [EMAIL: email_id]
-Slack: [SLACK: message_id]
+- Documents: [DOC: filename#p<page>] (e.g., [DOC: Cloud_Configuration_Standard.pdf#p2])
+- SQLite: [SQL: table:<actual_id_value>] — ALWAYS put the actual row ID value
+  (e.g., [SQL: payouts:PAY-8801], [SQL: creators:CR-208]). NEVER write column
+  names like `payout_id` or `primary_key`.
+- Logs: [LOG: filename:<line_number>] (e.g., [LOG: cloud_acl_audit.json:7108])
+- Emails: [EMAIL: <email_id>] (e.g., [EMAIL: EM-0014])
+- Slack: [SLACK: <message_id>] (e.g., [SLACK: SL-0158])
 
-Put each citation in its own bracket.
-Never invent citations or duplicate the same citation.
+Put each citation in its own bracket. Never invent or duplicate citations.
+
+RESPONSE STRUCTURE:
+1. Give a direct, clearly structured answer to every part of the question with inline citations.
+2. End with a **Supporting Evidence** section grouping all verified sources used
+   (Policy/Financial Docs, SQLite Database, Logs, Emails, Slack).
 
 DATABASE SCHEMA:
 
@@ -114,6 +134,7 @@ class MWIAgent:
             tools.query_database,
             tools.search_knowledge_base,
             tools.search_logs,
+            tools.generate_export_file,
         ]
 
     def _call_with_retry(
@@ -310,6 +331,15 @@ class MWIAgent:
                 else:
                     try:
                         result = function(**function_args)
+                        if (
+                            function_name == "generate_export_file"
+                            and step_callback
+                        ):
+                            step_callback(
+                                turn,
+                                "file_generated",
+                                {"result": str(result)},
+                            )
 
                     except Exception as exc:
                         result = (

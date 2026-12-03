@@ -1,3 +1,5 @@
+import pandas as pd
+from fpdf import FPDF
 import json
 import pickle
 import re
@@ -199,3 +201,106 @@ def search_logs(
 
     header = f"Found {total_matches} total match(es) in {fname} (showing first {len(matches)}):\n"
     return header + "\n".join(matches)
+
+def _safe_pdf_text(text: str) -> str:
+    """Sanitizes Unicode symbols so FPDF's built-in fonts never crash."""
+    replacements = {
+        "₹": "INR ",
+        "—": "-",
+        "–": "-",
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+        "•": "-",
+        "→": "->",
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def generate_export_file(
+    filename: str,
+    file_format: str,
+    title: str = "MWI Forensic Investigation Report",
+    rows_json: str = "",
+    report_markdown: str = "",
+) -> str:
+    """
+    Generates a downloadable CSV, XLSX, or PDF file inside processed/exports/.
+    ONLY call this tool when the user explicitly requests a downloadable file/export/report
+    (e.g., 'export to CSV', 'give me an Excel file', 'generate a PDF report') OR when
+    presenting a large structured dataset/audit table that clearly warrants a file download.
+    - filename: base name without extension (e.g., 'q3_payout_audit')
+    - file_format: 'csv', 'xlsx', or 'pdf'
+    - title: report title (used for PDF header)
+    - rows_json: JSON array of objects (required for 'csv' and 'xlsx', optional for 'pdf')
+    - report_markdown: plain text / markdown narrative (used for 'pdf')
+    """
+    fmt = (file_format or "").strip().lower().lstrip(".")
+    if fmt not in {"csv", "xlsx", "pdf"}:
+        return "ERROR: file_format must be 'csv', 'xlsx', or 'pdf'."
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(filename).stem).strip("_") or "mwi_export"
+    export_dir = config.PROCESSED_DIR / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    out_path = export_dir / f"{safe_name}.{fmt}"
+
+    try:
+        if fmt in {"csv", "xlsx"}:
+            if not rows_json:
+                return "ERROR: rows_json (a JSON list of objects) is required for csv/xlsx export."
+            rows = json.loads(rows_json)
+            if not isinstance(rows, list) or not rows:
+                return "ERROR: rows_json must be a non-empty JSON array of objects."
+            df = pd.DataFrame(rows)
+            if fmt == "csv":
+                df.to_csv(out_path, index=False, encoding="utf-8-sig")
+            else:
+                df.to_excel(out_path, index=False, engine="openpyxl")
+
+        elif fmt == "pdf":
+            pdf = FPDF()
+            pdf.set_auto_page_break(auto=True, margin=15)
+            pdf.add_page()
+            pdf.set_font("Helvetica", "B", 15)
+            pdf.multi_cell(0, 8, _safe_pdf_text(title))
+            pdf.ln(3)
+
+            if report_markdown:
+                pdf.set_font("Helvetica", "", 10)
+                for line in report_markdown.splitlines():
+                    cleaned = re.sub(r"[#*_`]+", "", line).strip()
+                    if not cleaned:
+                        pdf.ln(3)
+                    else:
+                        pdf.multi_cell(0, 6, _safe_pdf_text(cleaned))
+
+            if rows_json:
+                try:
+                    rows = json.loads(rows_json)
+                    if isinstance(rows, list) and rows:
+                        pdf.ln(4)
+                        pdf.set_font("Helvetica", "B", 11)
+                        pdf.cell(0, 7, "Structured Data Summary", ln=True)
+                        pdf.set_font("Helvetica", "", 9)
+                        for idx, row in enumerate(rows[:100], start=1):
+                            row_str = " | ".join(f"{k}: {v}" for k, v in row.items())
+                            pdf.multi_cell(0, 5, _safe_pdf_text(f"{idx}. {row_str}"))
+                except json.JSONDecodeError:
+                    pass
+
+            pdf.output(str(out_path))
+
+    except Exception as exc:
+        return f"EXPORT ERROR: {exc}"
+
+    return json.dumps(
+        {
+            "status": "success",
+            "file_path": str(out_path),
+            "filename": out_path.name,
+            "format": fmt,
+        }
+    )

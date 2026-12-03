@@ -1,7 +1,9 @@
 import json
 import os
+import re
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -12,13 +14,56 @@ from agent import MWIAgent
 
 
 # --------------------------------------------------
-# PAGE CONFIGURATION
+# PAGE CONFIGURATION & CUSTOM STYLING
 # --------------------------------------------------
 
 st.set_page_config(
     page_title="MWI Forensic RAG Investigator",
     page_icon="🔍",
     layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    /* Cleaner typography & spacing */
+    .stChatMessage {
+        padding: 1rem 1.25rem;
+        border-radius: 12px;
+        margin-bottom: 0.75rem;
+    }
+    /* Polished Markdown tables */
+    .stMarkdown table {
+        width: 100%;
+        border-collapse: collapse;
+        margin: 0.75rem 0 1rem 0;
+        font-size: 0.92rem;
+        border-radius: 8px;
+        overflow: hidden;
+    }
+    .stMarkdown th {
+        background-color: rgba(128, 128, 128, 0.16);
+        font-weight: 600;
+        text-align: left;
+        padding: 0.55rem 0.75rem;
+        border-bottom: 2px solid rgba(128, 128, 128, 0.3);
+    }
+    .stMarkdown td {
+        padding: 0.5rem 0.75rem;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.15);
+    }
+    .stMarkdown tr:nth-child(even) {
+        background-color: rgba(128, 128, 128, 0.05);
+    }
+    /* Inline code & citation readability */
+    .stMarkdown code {
+        padding: 0.12rem 0.35rem;
+        border-radius: 4px;
+        font-size: 0.86em;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 HISTORY_FILE = config.PROCESSED_DIR / "chat_history.json"
@@ -29,6 +74,46 @@ SAMPLE_QUESTIONS = [
     "What happened in the HDFC fraud alert on November 17? Which creator and transactions were involved, and was there a fraud override?",
     "Which creator received a DMCA notice from Apex Audio, and did MWI follow every step of its DMCA SOP?",
 ]
+
+
+# --------------------------------------------------
+# SAFE MARKDOWN RENDERER (PREVENTS ALL LATEX ERRORS)
+# --------------------------------------------------
+
+def sanitize_for_streamlit(text: str) -> str:
+    """Escapes stray '$' outside code blocks so Streamlit never triggers broken KaTeX/LaTeX."""
+    if not text:
+        return ""
+    parts = re.split(r"(```[\s\S]*?```|`[^`\n]+`)", text)
+    for i in range(0, len(parts), 2):
+        parts[i] = parts[i].replace("$", r"\$")
+    return "".join(parts)
+
+
+def render_download_buttons(files: list[dict], key_prefix: str) -> None:
+    """Renders download buttons for any CSV/XLSX/PDF files generated in a turn."""
+    if not files:
+        return
+    mime_map = {
+        "csv": "text/csv",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pdf": "application/pdf",
+    }
+    cols = st.columns(min(len(files), 3))
+    for idx, fmeta in enumerate(files):
+        fpath = Path(fmeta.get("file_path", ""))
+        fname = fmeta.get("filename", fpath.name)
+        fmt = fmeta.get("format", fpath.suffix.lstrip(".")).lower()
+        if fpath.exists():
+            with cols[idx % len(cols)]:
+                st.download_button(
+                    label=f"⬇️ Download {fname}",
+                    data=fpath.read_bytes(),
+                    file_name=fname,
+                    mime=mime_map.get(fmt, "application/octet-stream"),
+                    key=f"{key_prefix}_{idx}_{fname}",
+                    use_container_width=True,
+                )
 
 
 # --------------------------------------------------
@@ -98,6 +183,19 @@ def start_blank_chat() -> None:
     """Reset to a clean draft screen and clear URL query param."""
     st.session_state["current_chat_id"] = None
     st.query_params.pop("chat", None)
+
+
+def chat_matches_query(chat_data: dict, query: str) -> bool:
+    """Matches search query against chat title and all message contents."""
+    q = query.strip().lower()
+    if not q:
+        return True
+    if q in chat_data.get("title", "").lower():
+        return True
+    for msg in chat_data.get("messages", []):
+        if q in msg.get("content", "").lower():
+            return True
+    return False
 
 
 # --------------------------------------------------
@@ -201,6 +299,14 @@ def format_step(
             None,
             "text",
         )
+    if fn_name == "generate_export_file":
+        fname = fn_args.get("filename", "export")
+        fmt = fn_args.get("file_format", "")
+        return (
+            f"**Step {turn} — Generating Export** (`{fname}.{fmt}`)",
+            None,
+            "text",
+        )
     return (
         f"**Step {turn} — Synthesizing final report**",
         None,
@@ -218,7 +324,6 @@ if "chats" not in st.session_state:
     st.session_state["chats"] = load_all_chats()
 
 if "current_chat_id" not in st.session_state:
-    # Restore active chat on refresh via URL query param; otherwise start blank
     url_chat_id = st.query_params.get("chat")
     if url_chat_id and url_chat_id in st.session_state["chats"]:
         st.session_state["current_chat_id"] = url_chat_id
@@ -235,7 +340,7 @@ elif (
 
 
 # --------------------------------------------------
-# SIDEBAR
+# SIDEBAR (WITH HISTORY SEARCH)
 # --------------------------------------------------
 
 with st.sidebar:
@@ -252,16 +357,30 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    st.markdown("**Recent Chats**")
-
-    sorted_chat_ids = sorted(
-        st.session_state["chats"].keys(),
-        key=lambda cid: st.session_state["chats"][cid].get("updated_at", ""),
-        reverse=True,
+    search_query = st.text_input(
+        "Search History",
+        placeholder="🔎 Search past chats...",
+        label_visibility="collapsed",
     )
 
+    st.markdown("**Recent Chats**")
+
+    sorted_chat_ids = [
+        cid
+        for cid in sorted(
+            st.session_state["chats"].keys(),
+            key=lambda c: st.session_state["chats"][c].get("updated_at", ""),
+            reverse=True,
+        )
+        if chat_matches_query(st.session_state["chats"][cid], search_query)
+    ]
+
     if not sorted_chat_ids:
-        st.caption("No saved investigations yet.")
+        st.caption(
+            "No matching chats found."
+            if search_query.strip()
+            else "No saved investigations yet."
+        )
 
     for cid in sorted_chat_ids:
         chat_data = st.session_state["chats"][cid]
@@ -309,9 +428,8 @@ with st.sidebar:
 
 st.title("MWI Enterprise Forensic Investigator")
 st.caption(
-    "Ask any multi-hop question across databases, policies, "
-    "emails, Slack threads, and system logs. "
-    "Press **Ctrl + Shift + O** anytime for a new chat."
+    "Ask any multi-hop question across databases, policies, emails, Slack threads, and logs. "
+    "Press **Ctrl + Shift + O** for a new chat, or ask to export any findings as **CSV, Excel, or PDF**."
 )
 
 if not os.getenv("GEMINI_API_KEY"):
@@ -326,7 +444,7 @@ except Exception as exc:
 
 
 # --------------------------------------------------
-# RENDER PREVIOUS MESSAGES (IF AN EXISTING CHAT IS OPEN)
+# RENDER PREVIOUS MESSAGES
 # --------------------------------------------------
 
 current_chat_id = st.session_state["current_chat_id"]
@@ -336,7 +454,7 @@ current_messages = (
     else []
 )
 
-for msg in current_messages:
+for msg_idx, msg in enumerate(current_messages):
     with st.chat_message(msg["role"]):
         if msg.get("steps"):
             with st.expander(
@@ -347,14 +465,16 @@ for msg in current_messages:
                     st.markdown(title)
                     if code_block:
                         st.code(code_block, language=language)
-        st.markdown(msg["content"])
+        st.markdown(sanitize_for_streamlit(msg["content"]))
+        if msg.get("files"):
+            render_download_buttons(msg["files"], key_prefix=f"hist_{current_chat_id}_{msg_idx}")
 
 
 # --------------------------------------------------
 # HANDLE USER INPUT
 # --------------------------------------------------
 
-prompt = st.chat_input("Ask an investigation question...")
+prompt = st.chat_input("Ask an investigation question (or request a CSV / Excel / PDF export)...")
 
 if not prompt and st.session_state.get("pending_prompt"):
     prompt = st.session_state.pop("pending_prompt")
@@ -364,7 +484,6 @@ if prompt:
     if not prompt:
         st.stop()
 
-    # Only create a saved chat entry when the user actually sends a message
     if current_chat_id is None:
         current_chat_id = uuid.uuid4().hex[:8]
         st.session_state["chats"][current_chat_id] = {
@@ -378,18 +497,28 @@ if prompt:
     current_chat = st.session_state["chats"][current_chat_id]
     is_first_message = len(current_chat["messages"]) == 0
 
-    # Save user message
     current_chat["messages"].append({"role": "user", "content": prompt})
     current_chat["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     save_all_chats(st.session_state["chats"])
 
     with st.chat_message("user"):
-        st.markdown(prompt)
+        st.markdown(sanitize_for_streamlit(prompt))
 
     with st.chat_message("assistant"):
         steps_log = []
+        generated_files = []
+
         with st.status("Investigating across MWI data sources...", expanded=True) as status:
             def on_step(turn, fn_name, fn_args):
+                if fn_name == "file_generated":
+                    try:
+                        meta = json.loads(fn_args.get("result", "{}"))
+                        if meta.get("status") == "success":
+                            generated_files.append(meta)
+                    except json.JSONDecodeError:
+                        pass
+                    return
+
                 title, code_block, language = format_step(turn, fn_name, fn_args)
                 steps_log.append([title, code_block, language])
                 st.markdown(title)
@@ -411,14 +540,19 @@ if prompt:
                 status.update(label="Investigation failed", state="error", expanded=True)
                 answer = f"**Investigation Error**\n\n`{type(exc).__name__}: {exc}`"
 
-        st.markdown(answer)
+        st.markdown(sanitize_for_streamlit(answer))
+        if generated_files:
+            render_download_buttons(
+                generated_files,
+                key_prefix=f"live_{current_chat_id}_{len(current_chat['messages'])}",
+            )
 
-    # Save assistant response
     current_chat["messages"].append(
         {
             "role": "assistant",
             "content": answer,
             "steps": steps_log,
+            "files": generated_files,
         }
     )
 
